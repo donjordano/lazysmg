@@ -26,7 +26,7 @@ pub fn detect_storage_devices() -> Vec<StorageDevice> {
         .map(|disk| {
             let mount_str = disk.mount_point().to_string_lossy().to_string();
             // Consider device ejectable if mount point starts with "/Volumes/"
-            let ejectable = mount_str.starts_with("/Volumes/");
+            let ejectable = ["/Volumes/", "/media/", "/run/media/"].iter().any(|p| mount_str.starts_with(p));
 
             // Try to gather extra info using "diskutil info"
             let vendor_info = {
@@ -85,10 +85,11 @@ pub fn detect_storage_devices() -> Vec<StorageDevice> {
 /// Returns Ok(()) if the command succeeds; otherwise returns an error.
 pub fn eject_device(device: &StorageDevice) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
-    let output = Command::new("diskutil")
-        .arg("eject")
-        .arg(&device.mount_point)
-        .output()?;
+    let output = if cfg!(target_os = "macos") {
+        Command::new("diskutil").arg("eject").arg(&device.mount_point).output()?
+    } else {
+        Command::new("umount").arg(&device.mount_point).output()?
+    };
     if output.status.success() {
         Ok(())
     } else {

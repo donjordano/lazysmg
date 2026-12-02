@@ -102,8 +102,7 @@ pub fn draw_app<B: Backend>(
         f.render_stateful_widget(list, left_chunks[0], &mut list_state);
 
         // Left panel: Device details.
-        let device_details = if !app.devices.is_empty() {
-            let device = &app.devices[app.selected];
+        let device_details = if let Some(device) = app.devices.get(app.selected) {
             let total_gb = device.total_space as f64 / 1024_f64.powi(3);
             let free_gb = device.available_space as f64 / 1024_f64.powi(3);
             let mut info = format!(
@@ -125,8 +124,7 @@ pub fn draw_app<B: Backend>(
         f.render_widget(details_paragraph, details_and_gauge[0]);
 
         // Left panel: Progress Bar gauge.
-        if !app.devices.is_empty() {
-            let device = &app.devices[app.selected];
+        if let Some(device) = app.devices.get(app.selected) {
             let total = device.total_space as f64;
             let free = device.available_space as f64;
             let used = total - free;
@@ -494,25 +492,8 @@ pub fn draw_app<B: Backend>(
                 let paragraph = Paragraph::new(text).block(block);
                 f.render_widget(paragraph, popup_area);
             },
-            AppMode::ConfirmFileOp { op_type, file_index, target_path } => {
-                // First get the correct file based on the stored index
-                let file_option = if let Some(ref entries) = app.full_scan_results {
-                    if *file_index < entries.len() {
-                        Some(&entries[*file_index])
-                    } else {
-                        None
-                    }
-                } else if let Some(ref entries) = app.file_entries {
-                    if *file_index < entries.len() {
-                        Some(&entries[*file_index])
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(file) = file_option {
+            AppMode::ConfirmFileOp { op_type, source_path, target_path } => {
+                {
                     let popup_area = centered_rect(70, 30, size);
 
                     // Clear the background first
@@ -526,7 +507,7 @@ pub fn draw_app<B: Backend>(
                                 "[ Confirm Copy ]",
                                 format!(
                                     "Are you sure you want to copy this file?\n\nSource: {}\nDestination: {}\n\nPress Y to confirm, N to cancel.",
-                                    file.path, target
+                                    source_path, target
                                 )
                             )
                         },
@@ -537,7 +518,7 @@ pub fn draw_app<B: Backend>(
                                 "[ Confirm Move ]",
                                 format!(
                                     "Are you sure you want to move this file?\n\nSource: {}\nDestination: {}\n\nPress Y to confirm, N to cancel.",
-                                    file.path, target
+                                    source_path, target
                                 )
                             )
                         },
@@ -545,7 +526,7 @@ pub fn draw_app<B: Backend>(
                             "[ Confirm Delete ]",
                             format!(
                                 "Are you sure you want to delete this file?\n\nFile: {}\n\nThis action cannot be undone!\n\nPress Y to confirm, N to cancel.",
-                                file.path
+                                source_path
                             )
                         ),
                     };

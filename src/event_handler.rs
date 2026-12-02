@@ -57,40 +57,40 @@ pub async fn process_event(
                                 app.refresh();
                             },
                             KeyCode::Char('e') => {
-                                if !app.devices.is_empty() && app.devices[app.selected].ejectable {
+                                if app.devices.get(app.selected).is_some_and(|d| d.ejectable) {
                                     *mode = AppMode::ConfirmEject(app.selected);
                                 }
                             },
                             // File operations when right panel is focused
                             KeyCode::Char('d') if app.focus == crate::PanelFocus::Right => {
-                                if app.get_selected_file_entry().is_some() {
+                                if let Some(file) = app.get_selected_file_entry() {
                                     *mode = AppMode::ConfirmFileOp {
                                         op_type: crate::FileOperation::Delete,
-                                        file_index: app.selected_file_index,
+                                        source_path: file.path.clone(),
                                         target_path: None,
                                     };
                                 }
                             },
                             KeyCode::Char('c') if app.focus == crate::PanelFocus::Right => {
-                                if let Some(file) = app.get_selected_file_entry() {
+                                if let (Some(file), Some(dev)) = (app.get_selected_file_entry(), app.devices.get(app.selected)) {
                                     // For now, set a dummy target path
-                                    let target_path = format!("{}/copied_{}", app.devices[app.selected].mount_point,
+                                    let target_path = format!("{}/copied_{}", dev.mount_point,
                                         std::path::Path::new(&file.path).file_name().unwrap_or_default().to_string_lossy());
                                     *mode = AppMode::ConfirmFileOp {
                                         op_type: crate::FileOperation::Copy,
-                                        file_index: app.selected_file_index,
+                                        source_path: file.path.clone(),
                                         target_path: Some(target_path),
                                     };
                                 }
                             },
                             KeyCode::Char('m') if app.focus == crate::PanelFocus::Right => {
-                                if let Some(file) = app.get_selected_file_entry() {
+                                if let (Some(file), Some(dev)) = (app.get_selected_file_entry(), app.devices.get(app.selected)) {
                                     // For now, set a dummy target path
-                                    let target_path = format!("{}/moved_{}", app.devices[app.selected].mount_point,
+                                    let target_path = format!("{}/moved_{}", dev.mount_point,
                                         std::path::Path::new(&file.path).file_name().unwrap_or_default().to_string_lossy());
                                     *mode = AppMode::ConfirmFileOp {
                                         op_type: crate::FileOperation::Move,
-                                        file_index: app.selected_file_index,
+                                        source_path: file.path.clone(),
                                         target_path: Some(target_path),
                                     };
                                 }
@@ -223,41 +223,33 @@ pub async fn process_event(
                     AppMode::Ejected(_) => {
                         *mode = AppMode::Normal;
                     },
-                    AppMode::ConfirmFileOp { op_type, file_index, target_path } => {
+                    AppMode::ConfirmFileOp { op_type, source_path, target_path } => {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                // Clone needed values from the operation
                                 let op_type_clone = op_type.clone();
-                                let file_index_clone = *file_index;
+                                let source_path = source_path.clone();
                                 let target_path_clone = target_path.clone();
 
-                                // Get the source file path
-                                if let Some(file) = app.get_selected_file_entry() {
-                                    let source_path = file.path.clone();
+                                match perform_file_operation(&op_type_clone, &source_path, target_path_clone.as_deref()) {
+                                    Ok(result) => {
+                                        app.selected_file_index = 0;
+                                        app.file_list_offset = 0;
 
-                                    // Perform the file operation
-                                    match perform_file_operation(
-                                        &op_type_clone,
-                                        &source_path,
-                                        target_path_clone.as_deref()
-                                    ) {
-                                        Ok(result) => {
-                                            // Refresh file list after the operation
-                                            app.selected_file_index = 0;
-
+                                        // Drop the deleted path from every cached list.
+                                        if let FileOperation::Delete = op_type_clone {
                                             if let Some(ref mut entries) = app.full_scan_results {
-                                                // For deletion, remove from the list
-                                                if let FileOperation::Delete = op_type_clone {
-                                                    if file_index_clone < entries.len() {
-                                                        entries.remove(file_index_clone);
-                                                    }
-                                                }
+                                                entries.retain(|e| e.path != source_path);
                                             }
+                                            for entries in app.device_results.values_mut() {
+                                                entries.retain(|e| e.path != source_path);
+                                            }
+                                        }
 
-                                            // Trigger a refresh of the regular file listing as well
+                                        // Trigger a refresh of the regular file listing as well
+                                        if let Some(dev) = app.devices.get(app.selected) {
+                                            let mount = dev.mount_point.clone();
                                             app.file_entries = None;
                                             app.scanning = true;
-                                            let mount = app.devices[app.selected].mount_point.clone();
                                             let sender = async_tx.clone();
                                             tokio::spawn(async move {
                                                 let result = tokio::task::spawn_blocking(move ||
@@ -267,15 +259,13 @@ pub async fn process_event(
                                                 );
                                                 let _ = sender.send(result).await;
                                             });
-
-                                            *mode = AppMode::Ejected(format!("File operation result: {}", result));
-                                        },
-                                        Err(err) => {
-                                            *mode = AppMode::Ejected(format!("Operation failed: {}", err));
                                         }
+
+                                        *mode = AppMode::Ejected(format!("File operation result: {}", result));
+                                    },
+                                    Err(err) => {
+                                        *mode = AppMode::Ejected(format!("Operation failed: {}", err));
                                     }
-                                } else {
-                                    *mode = AppMode::Normal;
                                 }
                             },
                             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {

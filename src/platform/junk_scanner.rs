@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     error::Error,
-    fs,
     path::PathBuf,
     time::Duration,
 };
@@ -13,12 +12,15 @@ use crate::scanner::{FileEntry, ScanProgressMessage};
 
 #[derive(Debug, Deserialize)]
 pub struct JunkPathsConfig {
+    #[serde(default)]
     macos: JunkPathsSection,
-    // linux: JunkPathsSection,
-    // windows: JunkPathsSection,
+    #[serde(default)]
+    linux: JunkPathsSection,
+    #[serde(default)]
+    windows: JunkPathsSection,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct JunkPathsSection {
     paths: Vec<String>,
 }
@@ -99,15 +101,8 @@ impl JunkScanResults {
 
 /// Load junk paths from the built-in TOML configuration file
 pub fn load_junk_paths_config() -> Result<JunkPathsConfig, Box<dyn Error>> {
-    let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("platform")
-        .join("junk_paths.toml");
-
-    let content = fs::read_to_string(config_path)?;
-    let config: JunkPathsConfig = toml::from_str(&content)?;
-
-    Ok(config)
+    // Embedded at build time so the binary works without the source tree.
+    Ok(toml::from_str(include_str!("junk_paths.toml"))?)
 }
 
 /// Get junk paths for the current OS, with expanded home directories
@@ -115,14 +110,13 @@ pub fn get_junk_paths_for_current_os() -> Result<Vec<String>, Box<dyn Error>> {
     let config = load_junk_paths_config()?;
 
     // Get paths for the current OS
-    #[cfg(target_os = "macos")]
-    let paths = config.macos.paths;
-
-    #[cfg(target_os = "linux")]
-    let paths = config.linux.paths;
-
-    #[cfg(target_os = "windows")]
-    let paths = config.windows.paths;
+    let paths = if cfg!(target_os = "macos") {
+        config.macos.paths
+    } else if cfg!(target_os = "windows") {
+        config.windows.paths
+    } else {
+        config.linux.paths
+    };
 
     // Expand paths (~ and environment variables)
     let expanded_paths = paths.iter()

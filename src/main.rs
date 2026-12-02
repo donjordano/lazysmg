@@ -35,8 +35,8 @@ pub enum AppMode {
     Scanning { device_index: usize, spinner_index: usize },
     FullScan { device_index: usize, spinner_index: usize },
     ConfirmFileOp { 
-        op_type: FileOperation, 
-        file_index: usize,
+        op_type: FileOperation,
+        source_path: String, // fixed when the prompt opens, so the list changing cannot retarget it
         target_path: Option<String> // For copy/move operations
     },
 }
@@ -209,7 +209,9 @@ pub fn perform_file_operation(
                 let source_path = Path::new(source_path);
                 let target_path = Path::new(target);
                 
-                // Create parent directory if it doesn't exist
+                if target_path.exists() {
+                    return Err(format!("Target already exists: {}", target_path.display()).into());
+                }
                 if let Some(parent) = target_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -226,7 +228,9 @@ pub fn perform_file_operation(
                 let source_path = Path::new(source_path);
                 let target_path = Path::new(target);
                 
-                // Create parent directory if it doesn't exist
+                if target_path.exists() {
+                    return Err(format!("Target already exists: {}", target_path.display()).into());
+                }
                 if let Some(parent) = target_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -240,25 +244,43 @@ pub fn perform_file_operation(
         },
         FileOperation::Delete => {
             let path = Path::new(source_path);
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-                Ok(format!("Deleted directory: {}", path.display()))
-            } else {
-                fs::remove_file(path)?;
-                Ok(format!("Deleted file: {}", path.display()))
+            // symlink_metadata: a symlink to a directory is removed as a link, never followed.
+            if fs::symlink_metadata(path)?.is_dir() {
+                return Err(format!("Refusing to delete a directory: {}", path.display()).into());
             }
+            fs::remove_file(path)?;
+            Ok(format!("Deleted file: {}", path.display()))
         },
     }
 }
 
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // Initialize terminal.
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+
+    // A panic must not leave the shell in raw mode on the alternate screen.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+
+    let result = run(&mut terminal).await;
+    restore_terminal();
+    let _ = terminal.show_cursor();
+    result
+}
+
+async fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<(), Box<dyn Error>> {
 
     // Create an mpsc channel for device updates.
     let (device_tx, device_rx) = mpsc::channel();
@@ -296,11 +318,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // Update device list from listener.
         if let Ok(new_devices) = device_rx.try_recv() {
             // Store previous selection info before updating device list
-            let prev_selected = if !app.devices.is_empty() {
-                Some(app.devices[app.selected].mount_point.clone())
-            } else {
-                None
-            };
+            let prev_selected = app.devices.get(app.selected).map(|d| d.mount_point.clone());
             
             // Update the device list
             app.devices = new_devices;
@@ -473,7 +491,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         // Draw UI.
-        draw_app(&mut terminal, &app, &mode, &spinner_chars)?;
+        draw_app(terminal, &app, &mode, &spinner_chars)?;
 
         // Process key events.
         if process_event(&mut app, &mut mode, &scan_tx, &progress_tx).await? {
@@ -490,11 +508,5 @@ async fn main() -> Result<(), Box<dyn Error>> {
     drop(scan_tx);
     drop(progress_tx);
     
-    // Clean up terminal state
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    
-    // Return success
     Ok(())
 }
