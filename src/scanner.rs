@@ -1,5 +1,15 @@
-use std::{error::Error, path::Path, io, sync::Arc, time::Duration};
-use jwalk::{WalkDir, Parallelism};
+use std::{
+    collections::HashMap,
+    error::Error,
+    io,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use jwalk::{Parallelism, WalkDir};
 use tokio::sync::mpsc::Sender;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,183 +19,189 @@ pub struct FileEntry {
     pub size: u64,
 }
 
-/// Scans for files under the given `start_path` using jwalk for parallel directory traversal.
-/// This implementation iterates recursively over directories in parallel, skips over errors gracefully,
-/// obtains file metadata, and returns a vector of FileEntry items sorted in descending order by file size.
-/// Errors are wrapped to satisfy `Send + 'static` and are returned only if the traversal itself fails catastrophically.
-pub fn scan_files(start_path: &str) -> Result<Vec<FileEntry>, Box<dyn Error + Send + 'static>> {
-    let mut files = Vec::new();
+pub type ScanError = Box<dyn Error + Send + 'static>;
 
-    // Use automatic parallelism based on CPU cores
-    for entry in WalkDir::new(start_path)
+/// A finished directory listing, tagged with the mount it was made for so a late
+/// result for a device that is no longer selected can be ignored.
+pub type ListingMsg = (String, Result<Vec<FileEntry>, ScanError>);
+
+/// Every file under `path`, walked in parallel. Entries that cannot be read are skipped.
+pub fn walk_files(path: &str) -> impl Iterator<Item = FileEntry> {
+    WalkDir::new(path)
         .parallelism(Parallelism::RayonDefaultPool {
             busy_timeout: Duration::from_millis(100),
         })
         .into_iter()
         .filter_map(|e| e.ok())
-    {
-        // Check if it's a file
-        let ft = entry.file_type();
-        if ft.is_file() {
-            if let Ok(metadata) = entry.metadata() {
-                let path = entry.path();
-                let size = metadata.len();
-                let name = path
-                    .file_name()
-                    .map(|os_str| os_str.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                
-                files.push(FileEntry {
-                    name,
-                    path: path.to_string_lossy().into_owned(),
-                    size,
-                });
-            } else {
-                // If metadata access fails, log and continue
-                eprintln!("Failed to read metadata for {:?}", entry.path());
-                continue;
+        .filter_map(|entry| {
+            if !entry.file_type().is_file() {
+                return None;
             }
-        }
-    }
+            let size = entry.metadata().ok()?.len();
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            Some(FileEntry { name, path: path.to_string_lossy().into_owned(), size })
+        })
+}
 
+/// Recursive scan, files sorted by descending size.
+pub fn scan_files(start_path: &str) -> Result<Vec<FileEntry>, ScanError> {
+    let mut files: Vec<FileEntry> = walk_files(start_path).collect();
     files.sort_by(|a, b| b.size.cmp(&a.size));
     Ok(files)
 }
 
-/// Lists the contents of the directory at `start_path` (non-recursively) using jwalk.
-pub fn list_directory(start_path: &str) -> Result<Vec<FileEntry>, Box<dyn Error + Send + 'static>> {
+/// Lists the contents of the directory at `start_path` (non-recursively), sorted by name.
+pub fn list_directory(start_path: &str) -> Result<Vec<FileEntry>, ScanError> {
     let mut entries = Vec::new();
-    
-    // Use WalkDir with max_depth = 1 to list only immediate children.
+
     for entry in WalkDir::new(start_path)
         .max_depth(1)
         .parallelism(Parallelism::Serial)
         .into_iter()
-        .filter_map(|e| e.ok()) 
+        .filter_map(|e| e.ok())
     {
         // Skip the directory itself.
         if entry.path() == Path::new(start_path) {
             continue;
         }
-        
-        // Process files and directories with metadata
-        if let Ok(metadata) = entry.metadata() {
-            let ft = entry.file_type();
-            let is_file = ft.is_file();
-            let is_dir = ft.is_dir();
-            
-            if is_file || is_dir {
-                let size = metadata.len();
-                let name = entry
-                    .path()
-                    .file_name()
-                    .map(|os_str| os_str.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                    
-                entries.push(FileEntry {
-                    name,
-                    path: entry.path().to_string_lossy().into_owned(),
-                    size,
-                });
-            }
-        } else {
-            // Handle metadata access failure
-            return Err(Box::new(io::Error::new(
+
+        let metadata = entry.metadata().map_err(|_| {
+            Box::new(io::Error::new(
                 io::ErrorKind::Other,
                 format!("Failed to get metadata for {:?}", entry.path()),
-            )) as Box<dyn Error + Send + 'static>);
+            )) as ScanError
+        })?;
+        let ft = entry.file_type();
+        if ft.is_file() || ft.is_dir() {
+            entries.push(FileEntry {
+                name: entry
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: entry.path().to_string_lossy().into_owned(),
+                size: metadata.len(),
+            });
         }
     }
-    
-    // Optionally sort entries by name or by size.
+
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }
 
-/// Message types for progress reporting during a full storage scan
-#[derive(Debug, Clone)]
-pub enum ScanProgressMessage {
-    FileScanned {
-        size: u64,
-        path: String,
-    },
-    ScanComplete {
-        results: Vec<FileEntry>,
-        files_processed: usize,
-    },
-    JunkScanComplete {
-        results: Vec<FileEntry>,
-        files_processed: usize,
-        folder_summaries: Vec<(String, u64, usize)>, // path, size, file count
-    },
+/// Runs a directory listing (or a recursive scan) in the background and sends the result,
+/// tagged with `mount`, on `tx`.
+pub fn spawn_listing(tx: Sender<ListingMsg>, mount: String, recursive: bool) {
+    tokio::spawn(async move {
+        let path = mount.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if recursive { scan_files(&path) } else { list_directory(&path) }
+        })
+        .await
+        .unwrap_or_else(|e| Err(Box::new(e) as ScanError));
+        let _ = tx.send((mount, result)).await;
+    });
 }
 
-/// Performs a full scan of the storage device, reporting progress via the progress channel.
-/// This function is designed to be run in a background thread and will send progress updates
-/// through the provided channel.
-pub fn full_scan_with_progress(
-    start_path: &str,
-    _total_size: u64, // Not used directly but kept for API consistency
-    progress_tx: Sender<ScanProgressMessage>,
-) -> Result<(), Box<dyn Error + Send + 'static>> {
-    let mut files = Vec::new();
-    let progress_tx = Arc::new(progress_tx);
+static NEXT_SCAN_ID: AtomicU64 = AtomicU64::new(1);
 
-    for entry in WalkDir::new(start_path)
-        .parallelism(Parallelism::RayonDefaultPool {
-            busy_timeout: Duration::from_millis(100),
+/// State shared between the UI and one background scan. The scan updates the
+/// counters; the UI reads them. Setting `cancel` stops the scan.
+#[derive(Debug)]
+pub struct ScanShared {
+    pub id: u64,
+    pub cancel: AtomicBool,
+    pub bytes: AtomicU64,
+    pub files: AtomicU64,
+    pub current: Mutex<Option<String>>,
+}
+
+impl ScanShared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(ScanShared {
+            id: NEXT_SCAN_ID.fetch_add(1, Ordering::Relaxed),
+            cancel: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+            files: AtomicU64::new(0),
+            current: Mutex::new(None),
         })
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let ft = entry.file_type();
-        if ft.is_file() {
-            if let Ok(metadata) = entry.metadata() {
-                let path = entry.path();
-                let size = metadata.len();
-                let name = path
-                    .file_name()
-                    .map(|os_str| os_str.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                
-                // Send progress update with file path
-                let tx = Arc::clone(&progress_tx);
-                let file_path = path.to_string_lossy().into_owned();
-                let progress_msg = ScanProgressMessage::FileScanned { 
-                    size,
-                    path: file_path.clone()
-                };
-                // If sending fails, the application has likely closed
-                if let Err(_) = tx.blocking_send(progress_msg) {
-                    // Return early to avoid more errors
-                    return Ok(());
-                }
-                
-                files.push(FileEntry {
-                    name,
-                    path: path.to_string_lossy().into_owned(),
-                    size,
-                });
-            } else {
-                // Log metadata access failure
-                eprintln!("Failed to read metadata for {:?}", entry.path());
-                continue;
-            }
-        }
     }
 
-    // Sort files by size (largest first)
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Sent once when a scan finishes. A cancelled scan sends nothing.
+#[derive(Debug)]
+pub struct ScanComplete {
+    pub id: u64,
+    pub results: Vec<FileEntry>,
+    /// (folder, total size, file count); only set for junk scans.
+    pub folders: Option<Vec<(String, u64, usize)>>,
+}
+
+/// Scans every path in `paths`, updating `shared` as it goes. Blocking: run it with
+/// `spawn_blocking`. Returns `None` if the scan was cancelled.
+pub fn scan_paths(paths: &[String], shared: &ScanShared) -> Option<Vec<FileEntry>> {
+    let mut files = Vec::new();
+    for base in paths {
+        for entry in walk_files(base) {
+            if shared.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            shared.bytes.fetch_add(entry.size, Ordering::Relaxed);
+            // Publishing the current path costs a lock and a copy, so only do it now and then.
+            if shared.files.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+                if let Ok(mut cur) = shared.current.lock() {
+                    *cur = Some(entry.path.clone());
+                }
+            }
+            files.push(entry);
+        }
+    }
     files.sort_by(|a, b| b.size.cmp(&a.size));
-    
-    // Send completion message with results and file count
-    let files_processed = files.len();
-    let complete_msg = ScanProgressMessage::ScanComplete { 
-        results: files,
-        files_processed 
-    };
-    
-    // Ignore errors - the app may have been closed
-    let _ = progress_tx.blocking_send(complete_msg);
-    
-    Ok(())
+    Some(files)
+}
+
+/// Totals per parent folder, largest first.
+pub fn folder_totals(files: &[FileEntry]) -> Vec<(String, u64, usize)> {
+    let mut map: HashMap<String, (u64, usize)> = HashMap::new();
+    for f in files {
+        let parent = Path::new(&f.path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| f.path.clone());
+        let e = map.entry(parent).or_default();
+        e.0 += f.size;
+        e.1 += 1;
+    }
+    let mut v: Vec<_> = map.into_iter().map(|(p, (s, c))| (p, s, c)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}
+
+/// Runs a full or junk scan and sends the result on `tx`. Blocking.
+pub fn run_scan(paths: Vec<String>, shared: Arc<ScanShared>, tx: Sender<ScanComplete>, junk: bool) {
+    if let Some(results) = scan_paths(&paths, &shared) {
+        let folders = junk.then(|| folder_totals(&results));
+        // The app may already have quit; nothing to do then.
+        let _ = tx.blocking_send(ScanComplete { id: shared.id, results, folders });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_totals_groups_by_parent_and_sorts_by_size() {
+        let f = |p: &str, s| FileEntry { name: "x".into(), path: p.into(), size: s };
+        let t = folder_totals(&[f("/a/1", 5), f("/b/1", 100), f("/a/2", 7)]);
+        assert_eq!(t, vec![("/b".into(), 100, 1), ("/a".into(), 12, 2)]);
+    }
 }

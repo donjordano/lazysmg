@@ -1,15 +1,6 @@
-use std::process::Command;
-use sysinfo::{DiskExt, System, SystemExt};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StorageDevice {
-    pub name: String,
-    pub total_space: u64,
-    pub available_space: u64,
-    pub mount_point: String,
-    pub ejectable: bool,
-    pub vendor_info: Option<String>,
-}
+use std::{collections::HashMap, process::Command, sync::Mutex};
+use sysinfo::Disks;
+use super::StorageDevice;
 
 /// Detects storage devices (local and mounted) on macOS using the sysinfo crate.
 /// For each disk, we additionally run "diskutil info <mount_point>" and attempt to extract:
@@ -17,57 +8,18 @@ pub struct StorageDevice {
 /// - Device / Media Name (Manufacturer)
 /// - Protocol
 pub fn detect_storage_devices() -> Vec<StorageDevice> {
-    let mut sys = System::new_all();
-    sys.refresh_disks_list();
-    sys.refresh_disks();
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
 
-    sys.disks()
+    disks
         .iter()
         .map(|disk| {
             let mount_str = disk.mount_point().to_string_lossy().to_string();
             // Consider device ejectable if mount point starts with "/Volumes/"
             let ejectable = mount_str.starts_with("/Volumes/");
 
-            // Try to gather extra info using "diskutil info"
-            let vendor_info = {
-                let output = Command::new("diskutil")
-                    .arg("info")
-                    .arg(&mount_str)
-                    .output();
-
-                if let Ok(output) = output {
-                    let info_str = String::from_utf8_lossy(&output.stdout);
-                    let mut media = None;
-                    let mut protocol = None;
-                    let mut fs_type = None;
-                    for line in info_str.lines() {
-                        if line.contains("Device / Media Name:") {
-                            media = line.split(':').nth(1).map(|s| s.trim().to_string());
-                        } else if line.contains("Protocol:") {
-                            protocol = line.split(':').nth(1).map(|s| s.trim().to_string());
-                        } else if line.contains("File System Personality:") {
-                            fs_type = line.split(':').nth(1).map(|s| s.trim().to_string());
-                        }
-                    }
-                    let mut info_vec = Vec::new();
-                    if let Some(fs) = fs_type {
-                        info_vec.push(format!("FS: {}", fs));
-                    }
-                    if let Some(manu) = media {
-                        info_vec.push(format!("Manufacturer: {}", manu));
-                    }
-                    if let Some(proto) = protocol {
-                        info_vec.push(format!("Protocol: {}", proto));
-                    }
-                    if !info_vec.is_empty() {
-                        Some(info_vec.join(", "))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
+            let vendor_info = vendor_info_cached(&mount_str);
 
             StorageDevice {
                 name: disk.name().to_string_lossy().to_string(),
@@ -81,21 +33,45 @@ pub fn detect_storage_devices() -> Vec<StorageDevice> {
         .collect()
 }
 
-/// Ejects a storage device on macOS by invoking "diskutil eject <mount_point>".
-/// Returns Ok(()) if the command succeeds; otherwise returns an error.
+/// Ejects a storage device by invoking "diskutil eject <mount_point>".
 pub fn eject_device(device: &StorageDevice) -> Result<(), Box<dyn std::error::Error>> {
-    use std::process::Command;
-    let output = Command::new("diskutil")
-        .arg("eject")
-        .arg(&device.mount_point)
-        .output()?;
+    let output = Command::new("diskutil").arg("eject").arg(&device.mount_point).output()?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "diskutil error: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into())
+        Err(format!("diskutil error: {}", String::from_utf8_lossy(&output.stderr)).into())
     }
+}
+
+/// `diskutil info` costs a process spawn per disk and its answer does not change while
+/// a disk stays mounted, so ask once per mount point. 
+fn vendor_info_cached(mount: &str) -> Option<String> {
+    static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().ok()?;
+    guard
+        .get_or_insert_with(HashMap::new)
+        .entry(mount.to_string())
+        .or_insert_with(|| read_vendor_info(mount))
+        .clone()
+}
+
+fn read_vendor_info(mount: &str) -> Option<String> {
+    let output = Command::new("diskutil").arg("info").arg(mount).output().ok()?;
+    let info_str = String::from_utf8_lossy(&output.stdout);
+    let (mut media, mut protocol, mut fs_type) = (None, None, None);
+    for line in info_str.lines() {
+        let value = line.split(':').nth(1).map(|s| s.trim().to_string());
+        if line.contains("Device / Media Name:") {
+            media = value;
+        } else if line.contains("Protocol:") {
+            protocol = value;
+        } else if line.contains("File System Personality:") {
+            fs_type = value;
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(v) = fs_type { parts.push(format!("FS: {}", v)); }
+    if let Some(v) = media { parts.push(format!("Manufacturer: {}", v)); }
+    if let Some(v) = protocol { parts.push(format!("Protocol: {}", v)); }
+    if parts.is_empty() { None } else { Some(parts.join(", ")) }
 }

@@ -1,6 +1,6 @@
 # Lazy Storage Manager
 
-Lazy Storage Manager is a modular terminal-based application written in Rust for managing HDD/SSD storage. Currently, it targets macOS but is designed with a modular architecture that makes it easy to extend support to Linux and Windows in the future.
+Lazy Storage Manager is a modular terminal-based application written in Rust for managing HDD/SSD storage. It runs on macOS and Linux. Windows is not supported.
 
 The application features an interactive TUI built with [ratatui](https://crates.io/crates/ratatui) and [crossterm](https://crates.io/crates/crossterm). It provides key functionalities including:
 
@@ -20,7 +20,7 @@ The application features an interactive TUI built with [ratatui](https://crates.
   A detailed help overlay is available (triggered by the “?” key) to guide users with all available shortcuts and commands.
 
 ---
-## Screennshots
+## Screenshots
 - **Main Interface:**
   ![Main Interface](screenshots/main-interface.png)
 
@@ -50,16 +50,19 @@ The project is organized into the following modules:
 - **`scanner.rs`**
   Implements the file system scanning logic. It provides two main functions:
   - `list_directory`: A quick, non‑recursive listing of the selected device’s root.
-  - `scan_files_with_progress`: A full deep scan of a storage device that updates progress using atomic counters and returns a list of files sorted by size.
+  - `run_scan`: A full or junk scan that runs in the background, reports progress through atomic counters, can be cancelled, and returns a list of files sorted by size.
 
 - **`junk_scanner.rs`**
-  Contains logic for scanning known “junk” directories on the system. It loads configuration from a TOML file (located under the platform folder) and processes junk files by grouping them by folder. This module is useful for identifying orphaned data.
+  Loads the list of known “junk” directories for the current OS from `junk_paths.toml` (embedded in the binary, so edit it and rebuild). The scan itself lives in `scanner.rs`.
 
-- **`macos.rs`**
-  Provides macOS‑specific functionality. It uses the `sysinfo` crate to detect storage devices and leverages `diskutil` to extract extra device information (such as file system type, manufacturer, protocol) and for ejecting external devices.
+- **`platform/mod.rs`**
+  Defines `StorageDevice` and picks the platform code at compile time. Also decides which drive is the "system" drive that gets a junk scan.
 
-- **`storage/` (optional)**
-  This module (if used) could contain additional storage management logic or support for other operating systems.
+- **`platform/macos.rs`**
+  Detects devices with the `sysinfo` crate, reads extra details (file system, manufacturer, protocol) from `diskutil`, and ejects with `diskutil eject`.
+
+- **`platform/linux.rs`**
+  Detects devices with the `sysinfo` crate. It hides pseudo filesystems (tmpfs, squashfs, overlay and so on) and Snap/Docker/Flatpak mounts, and shows a drive that is mounted more than once (for example btrfs subvolumes) only once. Drives that are removable, or mounted under `/media` or `/run/media`, can be ejected. Ejecting unmounts the drive with `udisksctl`, or with `umount` if `udisksctl` is not installed.
 
 - **Configuration Files**
   A configuration file (e.g., `junk_paths.toml`) is used by the junk scanner to define directories that are considered “junk” on each operating system. This file makes the tool customizable without changing code.
@@ -79,10 +82,10 @@ The project is organized into the following modules:
   - Full scan: Recursively scans the entire device, tracking progress with a gauge and displaying results sorted by file size.
 
 - **Device and File Operations:**
-  Supports device refresh, ejection, as well as file-level operations (copy, move, delete) with confirmations.
+  Supports device refresh, ejection, as well as file-level operations (copy, move, delete) with confirmations. Delete works on files only, never on folders, and copy and move refuse to overwrite an existing file.
 
 - **Junk File Detection:**
-  (Optional) A junk scanning mode that detects and aggregates junk files by folder using a configurable set of rules.
+  Pressing `S` on the system drive scans known junk locations (caches, logs, trash) instead of the whole drive, and groups the files by folder. Press `Tab` to switch between the folder view and the file view.
 
 - **Help Overlay and Keyboard Shortcuts:**
   Provides an in‑app help screen that lists all available keyboard commands.
@@ -101,7 +104,7 @@ The project is organized into the following modules:
 1. **Clone the repository:**
    ```bash
    git clone https://github.com/donjordano/lazysmg.git
-   cd lazysng
+   cd lazysmg
    ```
 
 2. **Clean and build the project:**
@@ -120,11 +123,11 @@ The project is organized into the following modules:
    cargo run
    ```
 
-### Additional Setup for macOS
+### Platform notes
 
-- The application uses macOS-specific commands (via `diskutil`) for ejecting devices and extracting storage information. Ensure that these command-line tools are available on your system.
-
-- If you wish to modify junk scanning paths, edit the `junk_paths.toml` file located under the `src/platform/` directory.
+- **macOS:** uses `diskutil` for device details and for ejecting. It is part of macOS.
+- **Linux:** ejecting a drive needs `udisksctl` (part of udisks2) to work without root. Without it, the app falls back to `umount`, which usually needs root. Deleting files in system locations such as `/var/log` needs the right permissions.
+- To change the junk scanning paths, edit `src/platform/junk_paths.toml` and rebuild. It has one section per OS.
 
 ---
 
@@ -146,13 +149,17 @@ The project is organized into the following modules:
 
 - **File Listing and Scanning:**
   - `s` – Quick scan: update the non‑recursive file listing.
-  - `S` (Shift + s) – Trigger a full deep scan of the selected device.
-    The full scan shows progress in the bottom right gauge and, upon completion, updates the file listing (top right) with files sorted in descending order by size.
+  - `S` (Shift + s) – Scan the selected device. An external drive gets a full scan. The system drive gets a junk scan.
+    Progress shows in the bottom right gauge and, when it finishes, the file listing (top right) shows files sorted by size, largest first.
+  - `c` – Cancel a running scan.
+  - `Tab` – After a junk scan, switch between the folder view and the file view.
 
 - **File Operations (when the right panel is focused):**
-  - `d` – Delete a file (with confirmation).
+  - `d` – Delete a file (with confirmation). Folders cannot be deleted.
   - `c` – Copy a file (with confirmation).
   - `m` – Move a file (with confirmation).
+
+  Copy and move currently write to `<mount point>/copied_<name>` or `<mount point>/moved_<name>`. They stop with an error if that file already exists.
 
 ### Workflow
 
@@ -163,7 +170,7 @@ The project is organized into the following modules:
    Use the left panel (j/k) to select a device. The quick listing updates automatically.
 
 3. **Full Scan:**
-   Press `S` (uppercase S) to initiate a deep full scan. The bottom right panel will show a gauge with scan progress. When the scan completes, the file listing in the top right panel will update with a full recursive listing sorted by file size.
+   Press `S` (uppercase S) to scan. The bottom right panel shows a gauge with scan progress, and `c` cancels the scan. When it completes, the file listing in the top right panel updates with the results sorted by file size.
 
 4. **File Operations:**
    With the file list in focus, use keys such as `d`, `c`, or `m` to delete, copy, or move files, respectively. Confirm the operation when prompted.

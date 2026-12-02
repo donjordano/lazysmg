@@ -2,7 +2,7 @@ use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Span, Spans},
+    text::{Line, Span},
     widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Clear},
     Terminal,
 };
@@ -39,9 +39,12 @@ pub fn draw_app<B: Backend>(
     app: &App,
     mode: &AppMode,
     spinner_chars: &[&str],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    B::Error: 'static,
+{
     terminal.draw(|f| {
-        let size = f.size();
+        let size = f.area();
         // Outer layout: main area and bottom legend.
         let outer_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -79,7 +82,7 @@ pub fn draw_app<B: Backend>(
                 if dev.ejectable {
                     text = format!("{} ⏏", dev.name);
                 }
-                ListItem::new(Spans::from(text))
+                ListItem::new(Line::from(text))
             })
             .collect();
 
@@ -102,8 +105,7 @@ pub fn draw_app<B: Backend>(
         f.render_stateful_widget(list, left_chunks[0], &mut list_state);
 
         // Left panel: Device details.
-        let device_details = if !app.devices.is_empty() {
-            let device = &app.devices[app.selected];
+        let device_details = if let Some(device) = app.devices.get(app.selected) {
             let total_gb = device.total_space as f64 / 1024_f64.powi(3);
             let free_gb = device.available_space as f64 / 1024_f64.powi(3);
             let mut info = format!(
@@ -125,8 +127,7 @@ pub fn draw_app<B: Backend>(
         f.render_widget(details_paragraph, details_and_gauge[0]);
 
         // Left panel: Progress Bar gauge.
-        if !app.devices.is_empty() {
-            let device = &app.devices[app.selected];
+        if let Some(device) = app.devices.get(app.selected) {
             let total = device.total_space as f64;
             let free = device.available_space as f64;
             let used = total - free;
@@ -178,7 +179,7 @@ pub fn draw_app<B: Backend>(
             let visible_folders: Vec<(usize, &crate::FolderSummary)> = folder_summaries.iter()
                 .enumerate()
                 .skip(app.file_list_offset)
-                .take(20) // Show ~20 folders at a time
+                .take(crate::VISIBLE_ROWS)
                 .collect();
             
             // Show scroll indicators and count in the title
@@ -189,7 +190,7 @@ pub fn draw_app<B: Backend>(
             if app.file_list_offset > 0 {
                 title = format!("↟ {} ", title);
             }
-            if app.file_list_offset + 20 < folder_summaries.len() {
+            if app.file_list_offset + crate::VISIBLE_ROWS < folder_summaries.len() {
                 title = format!("{} ↡", title);
             }
             
@@ -226,7 +227,11 @@ pub fn draw_app<B: Backend>(
                 Style::default()
             };
             
-            let table = Table::new(rows)
+            let table = Table::new(rows, [
+                    Constraint::Percentage(70),
+                    Constraint::Percentage(20),
+                    Constraint::Percentage(10),
+                ])
                 .header(
                     Row::new(vec!["Folder Path", "Total Size", "Files"])
                         .style(Style::default().fg(Color::LightBlue))
@@ -236,19 +241,15 @@ pub fn draw_app<B: Backend>(
                     .borders(Borders::ALL)
                     .title(title)
                     .border_style(right_block_style))
-                .widths(&[
-                    Constraint::Percentage(70),
-                    Constraint::Percentage(20),
-                    Constraint::Percentage(10),
-                ]);
+                ;
             f.render_widget(table, right_chunks[0]);
         }
         // Right top panel - File listing (normal or full scan)
         else if (app.file_entries.is_some() && !app.scanning && !app.file_entries.as_ref().unwrap().is_empty()) || display_full_scan {
             let entries = if display_full_scan {
-                app.full_scan_results.as_ref().unwrap()
+                app.full_scan_results.as_ref().unwrap().as_slice()
             } else {
-                app.file_entries.as_ref().unwrap()
+                app.file_entries.as_ref().unwrap().as_slice()
             };
 
             let title = if display_full_scan {
@@ -261,7 +262,7 @@ pub fn draw_app<B: Backend>(
             let visible_entries: Vec<(usize, &crate::scanner::FileEntry)> = entries.iter()
                 .enumerate()
                 .skip(app.file_list_offset)
-                .take(20) // Show ~20 entries at a time
+                .take(crate::VISIBLE_ROWS)
                 .collect();
 
             // Show scroll indicators and count in the title
@@ -272,7 +273,7 @@ pub fn draw_app<B: Backend>(
             if app.file_list_offset > 0 {
                 title = format!("↟ {} ", title);
             }
-            if app.file_list_offset + 20 < entries.len() {
+            if app.file_list_offset + crate::VISIBLE_ROWS < entries.len() {
                 title = format!("{} ↡", title);
             }
 
@@ -309,7 +310,11 @@ pub fn draw_app<B: Backend>(
                 Style::default()
             };
 
-            let table = Table::new(rows)
+            let table = Table::new(rows, [
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(50),
+                    Constraint::Percentage(20),
+                ])
                 .header(
                     Row::new(vec!["Name", "Path", "File Size"])
                         .style(Style::default().fg(Color::LightBlue))
@@ -319,11 +324,7 @@ pub fn draw_app<B: Backend>(
                     .borders(Borders::ALL)
                     .title(title)
                     .border_style(right_block_style))
-                .widths(&[
-                    Constraint::Percentage(30),
-                    Constraint::Percentage(50),
-                    Constraint::Percentage(20),
-                ]);
+                ;
             f.render_widget(table, right_chunks[0]);
         } else {
             // Set different block style based on focus
@@ -419,7 +420,7 @@ pub fn draw_app<B: Backend>(
             if app.folder_summaries.is_some() && app.scan_mode == crate::ScanMode::JunkScan {
                 // Show junk scan help when folder summaries are displayed
                 let help_text = if app.folder_view_mode {
-                    "\n\n- Press 'Enter' to view files in this folder\n- Press 'Tab' to switch to file view\n- Press 'S' to rescan junk files"
+                    "\n\n- Press 'Tab' to switch to file view\n- Press 'S' to rescan junk files"
                 } else {
                     "\n\n- Press 'Tab' to switch to folder view\n- Press 'd' to delete file\n- Press 'S' to rescan junk files"
                 };
@@ -452,7 +453,7 @@ pub fn draw_app<B: Backend>(
             file_op_keys
         );
         // Use smaller text for the legend
-        let legend_text_spans = Spans::from(vec![
+        let legend_text_spans = Line::from(vec![
             Span::styled(legend_text, Style::default().add_modifier(Modifier::DIM).fg(Color::White))
         ]);
 
@@ -494,25 +495,8 @@ pub fn draw_app<B: Backend>(
                 let paragraph = Paragraph::new(text).block(block);
                 f.render_widget(paragraph, popup_area);
             },
-            AppMode::ConfirmFileOp { op_type, file_index, target_path } => {
-                // First get the correct file based on the stored index
-                let file_option = if let Some(ref entries) = app.full_scan_results {
-                    if *file_index < entries.len() {
-                        Some(&entries[*file_index])
-                    } else {
-                        None
-                    }
-                } else if let Some(ref entries) = app.file_entries {
-                    if *file_index < entries.len() {
-                        Some(&entries[*file_index])
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(file) = file_option {
+            AppMode::ConfirmFileOp { op_type, source_path, target_path } => {
+                {
                     let popup_area = centered_rect(70, 30, size);
 
                     // Clear the background first
@@ -526,7 +510,7 @@ pub fn draw_app<B: Backend>(
                                 "[ Confirm Copy ]",
                                 format!(
                                     "Are you sure you want to copy this file?\n\nSource: {}\nDestination: {}\n\nPress Y to confirm, N to cancel.",
-                                    file.path, target
+                                    source_path, target
                                 )
                             )
                         },
@@ -537,7 +521,7 @@ pub fn draw_app<B: Backend>(
                                 "[ Confirm Move ]",
                                 format!(
                                     "Are you sure you want to move this file?\n\nSource: {}\nDestination: {}\n\nPress Y to confirm, N to cancel.",
-                                    file.path, target
+                                    source_path, target
                                 )
                             )
                         },
@@ -545,7 +529,7 @@ pub fn draw_app<B: Backend>(
                             "[ Confirm Delete ]",
                             format!(
                                 "Are you sure you want to delete this file?\n\nFile: {}\n\nThis action cannot be undone!\n\nPress Y to confirm, N to cancel.",
-                                file.path
+                                source_path
                             )
                         ),
                     };
