@@ -2,7 +2,7 @@ use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Span, Spans},
+    text::{Line, Span},
     widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Clear},
     Terminal,
 };
@@ -39,9 +39,12 @@ pub fn draw_app<B: Backend>(
     app: &App,
     mode: &AppMode,
     spinner_chars: &[&str],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    B::Error: 'static,
+{
     terminal.draw(|f| {
-        let size = f.size();
+        let size = f.area();
         // Outer layout: main area and bottom legend.
         let outer_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -79,7 +82,7 @@ pub fn draw_app<B: Backend>(
                 if dev.ejectable {
                     text = format!("{} ⏏", dev.name);
                 }
-                ListItem::new(Spans::from(text))
+                ListItem::new(Line::from(text))
             })
             .collect();
 
@@ -224,7 +227,11 @@ pub fn draw_app<B: Backend>(
                 Style::default()
             };
             
-            let table = Table::new(rows)
+            let table = Table::new(rows, [
+                    Constraint::Percentage(70),
+                    Constraint::Percentage(20),
+                    Constraint::Percentage(10),
+                ])
                 .header(
                     Row::new(vec!["Folder Path", "Total Size", "Files"])
                         .style(Style::default().fg(Color::LightBlue))
@@ -234,11 +241,7 @@ pub fn draw_app<B: Backend>(
                     .borders(Borders::ALL)
                     .title(title)
                     .border_style(right_block_style))
-                .widths(&[
-                    Constraint::Percentage(70),
-                    Constraint::Percentage(20),
-                    Constraint::Percentage(10),
-                ]);
+                ;
             f.render_widget(table, right_chunks[0]);
         }
         // Right top panel - File listing (normal or full scan)
@@ -307,7 +310,11 @@ pub fn draw_app<B: Backend>(
                 Style::default()
             };
 
-            let table = Table::new(rows)
+            let table = Table::new(rows, [
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(50),
+                    Constraint::Percentage(20),
+                ])
                 .header(
                     Row::new(vec!["Name", "Path", "File Size"])
                         .style(Style::default().fg(Color::LightBlue))
@@ -317,11 +324,7 @@ pub fn draw_app<B: Backend>(
                     .borders(Borders::ALL)
                     .title(title)
                     .border_style(right_block_style))
-                .widths(&[
-                    Constraint::Percentage(30),
-                    Constraint::Percentage(50),
-                    Constraint::Percentage(20),
-                ]);
+                ;
             f.render_widget(table, right_chunks[0]);
         } else {
             // Set different block style based on focus
@@ -450,7 +453,7 @@ pub fn draw_app<B: Backend>(
             file_op_keys
         );
         // Use smaller text for the legend
-        let legend_text_spans = Spans::from(vec![
+        let legend_text_spans = Line::from(vec![
             Span::styled(legend_text, Style::default().add_modifier(Modifier::DIM).fg(Color::White))
         ]);
 

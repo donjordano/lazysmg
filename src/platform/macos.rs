@@ -1,5 +1,5 @@
 use std::{collections::HashMap, process::Command, sync::Mutex};
-use sysinfo::{DiskExt, System, SystemExt};
+use sysinfo::Disks;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageDevice {
@@ -17,11 +17,11 @@ pub struct StorageDevice {
 /// - Device / Media Name (Manufacturer)
 /// - Protocol
 pub fn detect_storage_devices() -> Vec<StorageDevice> {
-    let mut sys = System::new();
-    sys.refresh_disks_list();
-    sys.refresh_disks();
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
 
-    sys.disks()
+    disks
         .iter()
         .map(|disk| {
             let mount_str = disk.mount_point().to_string_lossy().to_string();
