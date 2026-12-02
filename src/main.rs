@@ -14,7 +14,7 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use ui::draw_app;
 use event_handler::process_event;
-use platform::macos::{detect_storage_devices, StorageDevice};
+use platform::{detect_storage_devices, StorageDevice};
 use std::sync::{Arc, atomic::Ordering};
 use scanner::{FileEntry, ListingMsg, ScanComplete, ScanShared, spawn_listing};
 
@@ -91,7 +91,7 @@ pub struct App {
     pub selected_file_index: usize,                // currently selected file in the list
     pub clipboard: Option<(String, FileOperation)>, // stores path and operation type for copy/move
     pub file_list_offset: usize,                   // scrolling offset for file list
-    pub device_results: std::collections::HashMap<String, Arc<Vec<FileEntry>>>, // results per device
+    pub device_results: std::collections::HashMap<String, Arc<Vec<FileEntry>>>, // results per device, keyed by mount point
     pub show_help: bool,                          // whether to show the help overlay
     pub scan_mode: ScanMode,                      // current scan mode
     pub folder_summaries: Option<Vec<FolderSummary>>, // folder summaries for junk scan
@@ -342,7 +342,7 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Resu
                 app.file_list_offset = 0;
                 app.full_scan_results = None;
 
-                if let Some(entries) = app.device_results.get(&app.devices[app.selected].name) {
+                if let Some(entries) = app.device_results.get(&app.devices[app.selected].mount_point) {
                     // Reuse the full scan we already have for this device.
                     app.full_scan_results = Some(Arc::clone(entries));
                 } else {
@@ -398,7 +398,7 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Resu
             app.scan_progress.files_processed = results.len() as u64;
             app.scan_progress.current_file = None;
             if let Some(dev) = app.devices.get(app.selected) {
-                app.device_results.insert(dev.name.clone(), Arc::clone(&results));
+                app.device_results.insert(dev.mount_point.clone(), Arc::clone(&results));
             }
             app.full_scan_results = Some(results);
             match done.folders {

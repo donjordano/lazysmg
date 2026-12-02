@@ -1,7 +1,7 @@
 use std::{error::Error, sync::{mpsc, Arc}, thread, time::Duration};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crate::{App, AppMode, PanelFocus, ScanProgress, FileOperation, ScanMode};
-use crate::platform::{macos, junk_scanner};
+use crate::platform::{self, junk_scanner};
 use crate::scanner::{run_scan, spawn_listing, ListingMsg, ScanComplete, ScanShared};
 use crate::perform_file_operation;
 use tokio::sync::mpsc::Sender;
@@ -118,7 +118,7 @@ pub async fn process_event(
                             KeyCode::Char('S') => {
                                 // Full scan (external drives) or junk scan (system storage)
                                 if let Some(device) = app.devices.get(app.selected) {
-                                    let is_system_storage = !device.ejectable;
+                                    let is_system_storage = platform::is_system_storage(device);
                                     let (paths, scan_mode) = if is_system_storage {
                                         match junk_scanner::get_junk_paths_for_current_os() {
                                             Ok(p) => (p, ScanMode::JunkScan),
@@ -165,7 +165,7 @@ pub async fn process_event(
                                     // Unused variable - remove it
                                     // let device_mount = device.mount_point.clone();
 
-                                    match macos::eject_device(device) {
+                                    match platform::eject_device(device) {
                                         Ok(()) => {
                                             // Use refresh instead of manual removal to ensure consistency
                                             app.refresh();
@@ -273,14 +273,14 @@ pub async fn process_event(
     Ok(false)
 }
 
-pub fn start_device_listener(tx: mpsc::Sender<Vec<crate::platform::macos::StorageDevice>>) {
+pub fn start_device_listener(tx: mpsc::Sender<Vec<crate::platform::StorageDevice>>) {
     thread::spawn(move || {
-        let mut old_devices = crate::platform::macos::detect_storage_devices();
+        let mut old_devices = crate::platform::detect_storage_devices();
         let mut last_check = std::time::Instant::now();
 
         loop {
             // Always check if we have an ejection event
-            let new_devices = crate::platform::macos::detect_storage_devices();
+            let new_devices = crate::platform::detect_storage_devices();
 
             // Send updated devices if there's a change or after a full refresh interval
             let time_since_refresh = last_check.elapsed();

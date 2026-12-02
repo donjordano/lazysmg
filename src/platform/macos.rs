@@ -1,15 +1,6 @@
 use std::{collections::HashMap, process::Command, sync::Mutex};
 use sysinfo::Disks;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StorageDevice {
-    pub name: String,
-    pub total_space: u64,
-    pub available_space: u64,
-    pub mount_point: String,
-    pub ejectable: bool,
-    pub vendor_info: Option<String>,
-}
+use super::StorageDevice;
 
 /// Detects storage devices (local and mounted) on macOS using the sysinfo crate.
 /// For each disk, we additionally run "diskutil info <mount_point>" and attempt to extract:
@@ -26,7 +17,7 @@ pub fn detect_storage_devices() -> Vec<StorageDevice> {
         .map(|disk| {
             let mount_str = disk.mount_point().to_string_lossy().to_string();
             // Consider device ejectable if mount point starts with "/Volumes/"
-            let ejectable = ["/Volumes/", "/media/", "/run/media/"].iter().any(|p| mount_str.starts_with(p));
+            let ejectable = mount_str.starts_with("/Volumes/");
 
             let vendor_info = vendor_info_cached(&mount_str);
 
@@ -42,35 +33,25 @@ pub fn detect_storage_devices() -> Vec<StorageDevice> {
         .collect()
 }
 
-/// Ejects a storage device on macOS by invoking "diskutil eject <mount_point>".
-/// Returns Ok(()) if the command succeeds; otherwise returns an error.
+/// Ejects a storage device by invoking "diskutil eject <mount_point>".
 pub fn eject_device(device: &StorageDevice) -> Result<(), Box<dyn std::error::Error>> {
-    use std::process::Command;
-    let output = if cfg!(target_os = "macos") {
-        Command::new("diskutil").arg("eject").arg(&device.mount_point).output()?
-    } else {
-        Command::new("umount").arg(&device.mount_point).output()?
-    };
+    let output = Command::new("diskutil").arg("eject").arg(&device.mount_point).output()?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "diskutil error: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into())
+        Err(format!("diskutil error: {}", String::from_utf8_lossy(&output.stderr)).into())
     }
 }
 
 /// `diskutil info` costs a process spawn per disk and its answer does not change while
-/// a disk stays mounted, so ask once per mount point. Only macOS has `diskutil`.
+/// a disk stays mounted, so ask once per mount point. 
 fn vendor_info_cached(mount: &str) -> Option<String> {
     static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
     let mut guard = CACHE.lock().ok()?;
     guard
         .get_or_insert_with(HashMap::new)
         .entry(mount.to_string())
-        .or_insert_with(|| if cfg!(target_os = "macos") { read_vendor_info(mount) } else { None })
+        .or_insert_with(|| read_vendor_info(mount))
         .clone()
 }
 

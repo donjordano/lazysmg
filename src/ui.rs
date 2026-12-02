@@ -420,7 +420,7 @@ where
             if app.folder_summaries.is_some() && app.scan_mode == crate::ScanMode::JunkScan {
                 // Show junk scan help when folder summaries are displayed
                 let help_text = if app.folder_view_mode {
-                    "\n\n- Press 'Enter' to view files in this folder\n- Press 'Tab' to switch to file view\n- Press 'S' to rescan junk files"
+                    "\n\n- Press 'Tab' to switch to file view\n- Press 'S' to rescan junk files"
                 } else {
                     "\n\n- Press 'Tab' to switch to folder view\n- Press 'd' to delete file\n- Press 'S' to rescan junk files"
                 };
