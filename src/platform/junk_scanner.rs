@@ -1,5 +1,4 @@
 use std::{error::Error, path::Path};
-use expanduser::expanduser;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -36,12 +35,30 @@ pub fn get_junk_paths_for_current_os() -> Result<Vec<String>, Box<dyn Error>> {
         config.linux.paths
     };
 
-    // Expand paths (~ and environment variables)
+    // Expand a leading ~/
     let expanded_paths = paths.iter()
-        .filter_map(|path| expanduser(path).ok())
+        .map(|p| expand_home(p))
         .filter(|p| Path::new(p).exists())
-        .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
     Ok(expanded_paths)
+}
+
+fn expand_home(path: &str) -> String {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest).to_string_lossy().into_owned(),
+        _ => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_home_only_touches_a_leading_tilde_slash() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(expand_home("~/x/"), format!("{}/x/", home.trim_end_matches('/')));
+        assert_eq!(expand_home("/var/~/x"), "/var/~/x");
+    }
 }
