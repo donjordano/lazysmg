@@ -50,16 +50,13 @@ The project is organized into the following modules:
 - **`scanner.rs`**
   Implements the file system scanning logic. It provides two main functions:
   - `list_directory`: A quick, non‑recursive listing of the selected device’s root.
-  - `scan_files_with_progress`: A full deep scan of a storage device that updates progress using atomic counters and returns a list of files sorted by size.
+  - `run_scan`: A full or junk scan that runs in the background, reports progress through atomic counters, can be cancelled, and returns a list of files sorted by size.
 
 - **`junk_scanner.rs`**
-  Contains logic for scanning known “junk” directories on the system. It loads configuration from a TOML file (located under the platform folder) and processes junk files by grouping them by folder. This module is useful for identifying orphaned data.
+  Loads the list of known “junk” directories for the current OS from `junk_paths.toml` (embedded in the binary). The scan itself lives in `scanner.rs`. This module is useful for identifying orphaned data.
 
 - **`macos.rs`**
   Provides macOS‑specific functionality. It uses the `sysinfo` crate to detect storage devices and leverages `diskutil` to extract extra device information (such as file system type, manufacturer, protocol) and for ejecting external devices.
-
-- **`storage/` (optional)**
-  This module (if used) could contain additional storage management logic or support for other operating systems.
 
 - **Configuration Files**
   A configuration file (e.g., `junk_paths.toml`) is used by the junk scanner to define directories that are considered “junk” on each operating system. This file makes the tool customizable without changing code.

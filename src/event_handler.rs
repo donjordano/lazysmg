@@ -1,18 +1,18 @@
-use std::{error::Error, sync::mpsc, thread, time::Duration};
+use std::{error::Error, sync::{mpsc, Arc}, thread, time::Duration};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crate::{App, AppMode, PanelFocus, ScanProgress, FileOperation, ScanMode};
 use crate::platform::{macos, junk_scanner};
-use crate::scanner::{scan_files, full_scan_with_progress, ScanProgressMessage};
+use crate::scanner::{run_scan, spawn_listing, ListingMsg, ScanComplete, ScanShared};
 use crate::perform_file_operation;
 use tokio::sync::mpsc::Sender;
 
 pub async fn process_event(
     app: &mut App,
     mode: &mut AppMode,
-    async_tx: &Sender<Result<Vec<crate::scanner::FileEntry>, Box<dyn Error + Send + 'static>>>,
-    progress_tx: &Sender<ScanProgressMessage>,
+    async_tx: &Sender<ListingMsg>,
+    progress_tx: &Sender<ScanComplete>,
 ) -> Result<bool, Box<dyn Error>> {
-    if event::poll(Duration::from_millis(200))? {
+    if event::poll(Duration::from_millis(100))? {
         if let Event::Key(key) = event::read()? {
             // Global key handlers
             match key.code {
@@ -96,16 +96,9 @@ pub async fn process_event(
                                 }
                             },
                             KeyCode::Char('s') => {
-                                // Regular scan (directory listing)
-                                if !app.devices.is_empty() {
-                                    let mount = app.devices[app.selected].mount_point.clone();
-                                    let sender = async_tx.clone();
-                                    tokio::spawn(async move {
-                                        let result = tokio::task::spawn_blocking(move || scan_files(&mount))
-                                            .await
-                                            .unwrap_or_else(|e| Err(Box::new(e) as Box<dyn Error + Send + 'static>));
-                                        let _ = sender.send(result).await;
-                                    });
+                                // Recursive listing of the selected device
+                                if let Some(dev) = app.devices.get(app.selected) {
+                                    spawn_listing(async_tx.clone(), dev.mount_point.clone(), true);
                                     *mode = AppMode::Scanning { device_index: app.selected, spinner_index: 0 };
                                 }
                             },
@@ -122,65 +115,42 @@ pub async fn process_event(
                                     app.file_list_offset = 0;
                                 }
                             },
-                            KeyCode::Enter => {
-                                // When in folder view, switch to file view showing files from selected folder
-                                if app.folder_view_mode && app.folder_summaries.is_some() {
-                                    app.folder_view_mode = false;
-                                    // TODO: Filter files to show only those from selected folder
-                                    app.selected_file_index = 0;
-                                    app.file_list_offset = 0;
-                                }
-                            },
                             KeyCode::Char('S') => {
-                                // Full device scan with progress tracking
-                                if !app.devices.is_empty() {
-                                    let device = &app.devices[app.selected];
-                                    let mount = device.mount_point.clone();
-                                    let total_size = device.total_space;
+                                // Full scan (external drives) or junk scan (system storage)
+                                if let Some(device) = app.devices.get(app.selected) {
                                     let is_system_storage = !device.ejectable;
+                                    let (paths, scan_mode) = if is_system_storage {
+                                        match junk_scanner::get_junk_paths_for_current_os() {
+                                            Ok(p) => (p, ScanMode::JunkScan),
+                                            Err(err) => {
+                                                *mode = AppMode::Ejected(format!("Junk scan failed: {}", err));
+                                                return Ok(false);
+                                            }
+                                        }
+                                    } else {
+                                        (vec![device.mount_point.clone()], ScanMode::FullScan)
+                                    };
 
-                                    // Reset folder view mode
                                     app.folder_view_mode = false;
                                     app.selected_folder_index = 0;
-
-                                    // Set up progress tracking
                                     app.scan_progress = ScanProgress {
-                                        total_bytes: total_size,
+                                        total_bytes: device.total_space,
                                         scanned_bytes: 0,
                                         files_processed: 0,
                                         in_progress: true,
                                         current_file: None,
                                     };
+                                    app.scan_mode = scan_mode;
 
-                                    // Create a clone of the progress channel
-                                    let progress_sender = progress_tx.clone();
-
-                                    // Different scan types based on device type
-                                    if is_system_storage {
-                                        // For system storage, scan for junk files
-                                        app.scan_mode = ScanMode::JunkScan;
-                                        
-                                        // Spawn the junk scan task
-                                        let progress_clone = progress_sender.clone();
-                                        tokio::spawn(async move {
-                                            let _ = junk_scanner::scan_system_junk(progress_clone).await;
-                                        });
-                                    } else {
-                                        // For external/ejectable devices, do a full scan
-                                        app.scan_mode = ScanMode::FullScan;
-                                        
-                                        // Spawn the full scan task
-                                        tokio::spawn(async move {
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                full_scan_with_progress(&mount, total_size, progress_sender)
-                                            }).await;
-                                        });
+                                    let shared = ScanShared::new();
+                                    if let Some(old) = app.scan.replace(shared.clone()) {
+                                        old.cancel();
                                     }
+                                    let tx = progress_tx.clone();
+                                    let junk = is_system_storage;
+                                    tokio::task::spawn_blocking(move || run_scan(paths, shared, tx, junk));
 
-                                    *mode = AppMode::FullScan {
-                                        device_index: app.selected,
-                                        spinner_index: 0
-                                    };
+                                    *mode = AppMode::FullScan { device_index: app.selected, spinner_index: 0 };
                                 }
                             },
                             _ => {}
@@ -238,10 +208,10 @@ pub async fn process_event(
                                         // Drop the deleted path from every cached list.
                                         if let FileOperation::Delete = op_type_clone {
                                             if let Some(ref mut entries) = app.full_scan_results {
-                                                entries.retain(|e| e.path != source_path);
+                                                Arc::make_mut(entries).retain(|e| e.path != source_path);
                                             }
                                             for entries in app.device_results.values_mut() {
-                                                entries.retain(|e| e.path != source_path);
+                                                Arc::make_mut(entries).retain(|e| e.path != source_path);
                                             }
                                         }
 
@@ -250,15 +220,7 @@ pub async fn process_event(
                                             let mount = dev.mount_point.clone();
                                             app.file_entries = None;
                                             app.scanning = true;
-                                            let sender = async_tx.clone();
-                                            tokio::spawn(async move {
-                                                let result = tokio::task::spawn_blocking(move ||
-                                                    crate::scanner::list_directory(&mount)
-                                                ).await.unwrap_or_else(|e|
-                                                    Err(Box::new(e) as Box<dyn Error + Send + 'static>)
-                                                );
-                                                let _ = sender.send(result).await;
-                                            });
+                                            spawn_listing(async_tx.clone(), mount, false);
                                         }
 
                                         *mode = AppMode::Ejected(format!("File operation result: {}", result));
@@ -295,6 +257,9 @@ pub async fn process_event(
                             },
                             // Cancel the full scan
                             KeyCode::Char('c') => {
+                                if let Some(scan) = app.scan.take() {
+                                    scan.cancel();
+                                }
                                 app.scan_progress.in_progress = false;
                                 *mode = AppMode::Normal;
                             },

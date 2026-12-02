@@ -6,12 +6,10 @@ paths = [
   "~/Library/Logs/",
   "/Library/Logs/",
   "~/Library/Developer/Xcode/DerivedData/",
-  "~/.Trash/",
-  "/Volumes/*/.Trashes/",
-  "~/Library/Application Support/MobileSync/Backup/",
-  "~/Library/Safari/",
-  "~/Library/Caches/com.apple.Safari/"
+  "~/.Trash/"
 ]
+# Left out on purpose: ~/Library/Safari (bookmarks, history), MobileSync/Backup (iPhone
+# backups), and any path inside ~/Library/Caches (it would be counted twice).
 
 [linux]
 # Common junk directories on Linux

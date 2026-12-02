@@ -2,12 +2,10 @@ mod ui;
 mod event_handler;
 mod platform;
 mod scanner;
-mod storage; // if needed
 
 use std::{
     error::Error,
     sync::mpsc,
-    time::Duration,
 };
 use crossterm::{
     execute,
@@ -17,7 +15,8 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use ui::draw_app;
 use event_handler::process_event;
 use platform::macos::{detect_storage_devices, StorageDevice};
-use scanner::{FileEntry, list_directory, ScanProgressMessage};
+use std::sync::{Arc, atomic::Ordering};
+use scanner::{FileEntry, ListingMsg, ScanComplete, ScanShared, spawn_listing};
 
 /// Which panel is focused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +74,9 @@ pub struct ScanProgress {
     pub current_file: Option<String>, // Currently being processed file
 }
 
+/// Rows the file and folder tables show at once; scrolling logic must match.
+pub const VISIBLE_ROWS: usize = 20;
+
 /// Main application state.
 #[derive(Debug)]
 pub struct App {
@@ -83,12 +85,13 @@ pub struct App {
     pub file_entries: Option<Vec<FileEntry>>, // current directory listing for the selected device
     pub scanning: bool,                        // whether a directory listing is in progress
     pub focus: PanelFocus,
-    pub full_scan_results: Option<Vec<FileEntry>>, // results from a full device scan
+    pub full_scan_results: Option<Arc<Vec<FileEntry>>>, // results from a full device scan
+    pub scan: Option<Arc<ScanShared>>,              // the running full/junk scan, if any
     pub scan_progress: ScanProgress,               // tracks progress during full scan
     pub selected_file_index: usize,                // currently selected file in the list
     pub clipboard: Option<(String, FileOperation)>, // stores path and operation type for copy/move
     pub file_list_offset: usize,                   // scrolling offset for file list
-    pub device_results: std::collections::HashMap<String, Vec<FileEntry>>, // results per device
+    pub device_results: std::collections::HashMap<String, Arc<Vec<FileEntry>>>, // results per device
     pub show_help: bool,                          // whether to show the help overlay
     pub scan_mode: ScanMode,                      // current scan mode
     pub folder_summaries: Option<Vec<FolderSummary>>, // folder summaries for junk scan
@@ -105,6 +108,7 @@ impl App {
             scanning: false,
             focus: PanelFocus::Left,
             full_scan_results: None,
+            scan: None,
             scan_progress: ScanProgress {
                 total_bytes: 0,
                 scanned_bytes: 0,
@@ -161,10 +165,8 @@ impl App {
         if max_index > 0 && self.selected_file_index < max_index {
             self.selected_file_index += 1;
             
-            // Adjust scroll offset if needed (maintain visibility)
-            // Assuming we show ~15 items at once
-            if self.selected_file_index >= self.file_list_offset + 14 {
-                self.file_list_offset = self.selected_file_index - 14;
+            if self.selected_file_index >= self.file_list_offset + VISIBLE_ROWS {
+                self.file_list_offset = self.selected_file_index + 1 - VISIBLE_ROWS;
             }
         }
     }
@@ -286,13 +288,9 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Resu
     let (device_tx, device_rx) = mpsc::channel();
     event_handler::start_device_listener(device_tx);
 
-    // Tokio mpsc channel for async directory listings.
-    let (scan_tx, mut scan_rx) =
-        tokio::sync::mpsc::channel::<Result<Vec<FileEntry>, Box<dyn Error + Send + 'static>>>(1);
-        
-    // Channel for full scan progress updates
-    let (progress_tx, mut progress_rx) = 
-        tokio::sync::mpsc::channel::<scanner::ScanProgressMessage>(100);
+    // Directory listings (tagged with their mount) and finished full/junk scans.
+    let (scan_tx, mut scan_rx) = tokio::sync::mpsc::channel::<ListingMsg>(8);
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<ScanComplete>(1);
 
     let devices = detect_storage_devices();
     let mut app = App::new(devices);
@@ -301,15 +299,8 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Resu
 
     // When the app starts, if there is at least one device, trigger a directory listing for it.
     let mut last_selected = app.selected;
-    if !app.devices.is_empty() {
-        let mount = app.devices[app.selected].mount_point.clone();
-        let sender = scan_tx.clone();
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || list_directory(&mount))
-                .await
-                .unwrap_or_else(|e| Err(Box::new(e) as Box<dyn Error + Send + 'static>));
-            let _ = sender.send(result).await;
-        });
+    if let Some(dev) = app.devices.get(app.selected) {
+        spawn_listing(scan_tx.clone(), dev.mount_point.clone(), false);
         app.scanning = true;
         mode = AppMode::Scanning { device_index: app.selected, spinner_index: 0 };
     }
@@ -317,196 +308,192 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Resu
     loop {
         // Update device list from listener.
         if let Ok(new_devices) = device_rx.try_recv() {
-            // Store previous selection info before updating device list
             let prev_selected = app.devices.get(app.selected).map(|d| d.mount_point.clone());
-            
-            // Update the device list
             app.devices = new_devices;
-            
-            // Update selection
+
             if app.devices.is_empty() {
                 app.selected = 0;
                 app.file_entries = None;
                 app.full_scan_results = None;
-            } else {
-                // Try to maintain the same device selection if possible
-                if let Some(prev_mount) = prev_selected {
-                    if let Some(index) = app.devices.iter().position(|dev| dev.mount_point == prev_mount) {
-                        app.selected = index;
-                    } else {
-                        // Previous device not found, reset selection and clear file entries
-                        app.selected = 0;
-                        app.file_entries = None;
-                        app.full_scan_results = None;
-                        // Trigger a directory listing for the new device
-                        mode = AppMode::Scanning { device_index: app.selected, spinner_index: 0 };
-                        last_selected = app.selected;
-                        
-                        // Start scan for the new selection
-                        let mount = app.devices[app.selected].mount_point.clone();
-                        let sender = scan_tx.clone();
-                        tokio::spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || list_directory(&mount))
-                                .await
-                                .unwrap_or_else(|e| Err(Box::new(e) as Box<dyn Error + Send + 'static>));
-                            let _ = sender.send(result).await;
-                        });
-                        app.scanning = true;
-                    }
-                } else if app.selected >= app.devices.len() {
-                    app.selected = app.devices.len() - 1;
+            } else if let Some(prev_mount) = prev_selected {
+                if let Some(index) = app.devices.iter().position(|dev| dev.mount_point == prev_mount) {
+                    app.selected = index;
+                } else {
+                    // Previous device is gone: select the first one and list it.
+                    app.selected = 0;
                     app.file_entries = None;
                     app.full_scan_results = None;
+                    mode = AppMode::Scanning { device_index: app.selected, spinner_index: 0 };
+                    last_selected = app.selected;
+                    spawn_listing(scan_tx.clone(), app.devices[0].mount_point.clone(), false);
+                    app.scanning = true;
                 }
+            } else if app.selected >= app.devices.len() {
+                app.selected = app.devices.len() - 1;
+                app.file_entries = None;
+                app.full_scan_results = None;
             }
         }
 
         // When in Normal mode, check if the selection changed.
         if let AppMode::Normal = mode {
             if !app.devices.is_empty() && app.selected != last_selected {
-                // A new device was selected
-                app.selected_file_index = 0;   // Reset selection
-                app.file_list_offset = 0;      // Reset scroll
-                
-                // Clear full scan results when switching devices
+                app.selected_file_index = 0;
+                app.file_list_offset = 0;
                 app.full_scan_results = None;
-                
-                // Get current device ID
-                let device_id = &app.devices[app.selected].name;
-                
-                // First check if we have full scan results for this device
-                let has_full_scan = app.device_results.contains_key(device_id);
-                
-                if has_full_scan {
-                    // Use the cached full scan results
-                    if let Some(entries) = app.device_results.get(device_id) {
-                        app.file_entries = Some(entries.clone());
-                        app.full_scan_results = Some(entries.clone());
-                    }
+
+                if let Some(entries) = app.device_results.get(&app.devices[app.selected].name) {
+                    // Reuse the full scan we already have for this device.
+                    app.full_scan_results = Some(Arc::clone(entries));
                 } else {
-                    // No full scan results, do a regular directory listing
                     app.scanning = true;
                     app.file_entries = None;
-                    
-                    let mount = app.devices[app.selected].mount_point.clone();
-                    let sender = scan_tx.clone();
-                    tokio::spawn(async move {
-                        let result = tokio::task::spawn_blocking(move || list_directory(&mount))
-                            .await
-                            .unwrap_or_else(|e| Err(Box::new(e) as Box<dyn Error + Send + 'static>));
-                        let _ = sender.send(result).await;
-                    });
-                    
-                    // Update mode to scanning
+                    spawn_listing(scan_tx.clone(), app.devices[app.selected].mount_point.clone(), false);
                     mode = AppMode::Scanning { device_index: app.selected, spinner_index: 0 };
                 }
-                
-                // Update last_selected.
                 last_selected = app.selected;
             }
         }
 
-        // In Scanning mode, update spinner and attempt to receive the file listing.
-        if let AppMode::Scanning { ref mut spinner_index, .. } = mode {
+        if let AppMode::Scanning { ref mut spinner_index, .. } | AppMode::FullScan { ref mut spinner_index, .. } = mode {
             *spinner_index = (*spinner_index + 1) % spinner_chars.len();
-            if let Ok(result) = scan_rx.try_recv() {
-                match result {
-                    Ok(file_entries) => {
-                        // Store in device cache if we have a device selected
-                        if !app.devices.is_empty() {
-                            let device_id = app.devices[app.selected].name.clone();
-                            app.device_results.insert(device_id, file_entries.clone());
-                        }
-                        
-                        app.file_entries = Some(file_entries);
-                        app.scanning = false;
+        }
+
+        // Directory listings. A result for a device that is no longer selected is dropped.
+        while let Ok((mount, result)) = scan_rx.try_recv() {
+            if app.devices.get(app.selected).map(|d| d.mount_point.as_str()) != Some(mount.as_str()) {
+                continue;
+            }
+            app.scanning = false;
+            match result {
+                Ok(entries) => {
+                    app.file_entries = Some(entries);
+                    if let AppMode::Scanning { .. } = mode {
                         mode = AppMode::Normal;
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    if let AppMode::Scanning { .. } = mode {
                         mode = AppMode::Ejected(format!("Scan failed: {}", e));
-                        app.scanning = false;
                     }
                 }
             }
         }
-        
-        // In FullScan mode, update spinner and check for progress updates
-        if let AppMode::FullScan { ref mut spinner_index, .. } = mode {
-            *spinner_index = (*spinner_index + 1) % spinner_chars.len();
-            
-            // Check for progress updates
-            while let Ok(progress_msg) = progress_rx.try_recv() {
-                match progress_msg {
-                    ScanProgressMessage::FileScanned { size, path } => {
-                        app.scan_progress.scanned_bytes += size;
-                        app.scan_progress.files_processed += 1;
-                        app.scan_progress.current_file = Some(path);
-                    },
-                    ScanProgressMessage::ScanComplete { results, files_processed } => {
-                        // Store full scan results in both places
-                        app.full_scan_results = Some(results.clone());
-                        
-                        // Also store in device cache if device is available
-                        if !app.devices.is_empty() {
-                            let device_id = app.devices[app.selected].name.clone();
-                            app.device_results.insert(device_id, results);
-                        }
-                        
-                        app.scan_progress.in_progress = false;
-                        app.scan_progress.files_processed = files_processed as u64;
-                        app.scan_progress.current_file = None;
-                        app.folder_summaries = None; // No folder summaries for regular scans
-                        mode = AppMode::Normal;
-                    },
-                    ScanProgressMessage::JunkScanComplete { results, files_processed, folder_summaries } => {
-                        // Store full scan results in both places
-                        app.full_scan_results = Some(results.clone());
-                        
-                        // Convert folder summaries to a format we can store
-                        let summaries = folder_summaries
+
+        // Progress of a running full/junk scan is read from counters the scan updates.
+        if let Some(scan) = &app.scan {
+            app.scan_progress.scanned_bytes = scan.bytes.load(Ordering::Relaxed);
+            app.scan_progress.files_processed = scan.files.load(Ordering::Relaxed);
+            app.scan_progress.current_file = scan.current.lock().ok().and_then(|c| c.clone());
+        }
+
+        while let Ok(done) = progress_rx.try_recv() {
+            // A scan that was cancelled or replaced has no matching id; ignore it.
+            if app.scan.as_ref().map(|s| s.id) != Some(done.id) {
+                continue;
+            }
+            app.scan = None;
+            let results = Arc::new(done.results);
+            app.scan_progress.in_progress = false;
+            app.scan_progress.files_processed = results.len() as u64;
+            app.scan_progress.current_file = None;
+            if let Some(dev) = app.devices.get(app.selected) {
+                app.device_results.insert(dev.name.clone(), Arc::clone(&results));
+            }
+            app.full_scan_results = Some(results);
+            match done.folders {
+                Some(folders) => {
+                    app.folder_summaries = Some(
+                        folders
                             .into_iter()
-                            .map(|(path, size, count)| FolderSummary {
-                                path,
-                                total_size: size,
-                                file_count: count,
-                            })
-                            .collect();
-                        
-                        app.folder_summaries = Some(summaries);
-                        
-                        // Also store in device cache if device is available
-                        if !app.devices.is_empty() {
-                            let device_id = app.devices[app.selected].name.clone();
-                            app.device_results.insert(device_id, results);
-                        }
-                        
-                        app.scan_progress.in_progress = false;
-                        app.scan_progress.files_processed = files_processed as u64;
-                        app.scan_progress.current_file = None;
-                        app.scan_mode = ScanMode::JunkScan;
-                        mode = AppMode::Normal;
-                    }
+                            .map(|(path, total_size, file_count)| FolderSummary { path, total_size, file_count })
+                            .collect(),
+                    );
+                    app.scan_mode = ScanMode::JunkScan;
                 }
+                None => app.folder_summaries = None,
+            }
+            if let AppMode::FullScan { .. } = mode {
+                mode = AppMode::Normal;
             }
         }
 
         // Draw UI.
         draw_app(terminal, &app, &mode, &spinner_chars)?;
 
-        // Process key events.
+        // Process key events (waits up to 100 ms for a key).
         if process_event(&mut app, &mut mode, &scan_tx, &progress_tx).await? {
             break;
         }
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // Create a short delay to allow any in-progress tasks to complete gracefully
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    
-    // Close the channels explicitly to prevent "channel closed" errors
-    drop(scan_tx);
-    drop(progress_tx);
-    
+    // Stop a running scan so the runtime can shut down.
+    if let Some(scan) = &app.scan {
+        scan.cancel();
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lazysmg-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn delete_removes_a_file_but_refuses_a_directory() {
+        let d = temp_dir("delete");
+        let file = d.join("a.txt");
+        fs::write(&file, "x").unwrap();
+        perform_file_operation(&FileOperation::Delete, file.to_str().unwrap(), None).unwrap();
+        assert!(!file.exists());
+
+        let sub = d.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("keep.txt"), "x").unwrap();
+        assert!(perform_file_operation(&FileOperation::Delete, sub.to_str().unwrap(), None).is_err());
+        assert!(sub.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_and_move_never_overwrite_an_existing_target() {
+        let d = temp_dir("copy");
+        let (src, dst) = (d.join("src.txt"), d.join("dst.txt"));
+        fs::write(&src, "new").unwrap();
+        fs::write(&dst, "old").unwrap();
+        for op in [FileOperation::Copy, FileOperation::Move] {
+            let r = perform_file_operation(&op, src.to_str().unwrap(), dst.to_str());
+            assert!(r.is_err());
+        }
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+        assert!(src.exists());
+
+        let fresh = d.join("fresh.txt");
+        perform_file_operation(&FileOperation::Copy, src.to_str().unwrap(), fresh.to_str()).unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "new");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn selection_scrolls_with_the_visible_window_and_stops_at_the_end() {
+        let mut app = App::new(vec![]);
+        let n = VISIBLE_ROWS + 5;
+        app.file_entries = Some(
+            (0..n).map(|i| FileEntry { name: i.to_string(), path: i.to_string(), size: 0 }).collect(),
+        );
+        for _ in 0..n + 3 {
+            app.next_file();
+            // The selected row must always be inside the window the UI draws.
+            assert!(app.selected_file_index >= app.file_list_offset);
+            assert!(app.selected_file_index < app.file_list_offset + VISIBLE_ROWS);
+        }
+        assert_eq!(app.selected_file_index, n - 1);
+    }
 }

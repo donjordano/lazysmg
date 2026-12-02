@@ -176,7 +176,7 @@ pub fn draw_app<B: Backend>(
             let visible_folders: Vec<(usize, &crate::FolderSummary)> = folder_summaries.iter()
                 .enumerate()
                 .skip(app.file_list_offset)
-                .take(20) // Show ~20 folders at a time
+                .take(crate::VISIBLE_ROWS)
                 .collect();
             
             // Show scroll indicators and count in the title
@@ -187,7 +187,7 @@ pub fn draw_app<B: Backend>(
             if app.file_list_offset > 0 {
                 title = format!("↟ {} ", title);
             }
-            if app.file_list_offset + 20 < folder_summaries.len() {
+            if app.file_list_offset + crate::VISIBLE_ROWS < folder_summaries.len() {
                 title = format!("{} ↡", title);
             }
             
@@ -244,9 +244,9 @@ pub fn draw_app<B: Backend>(
         // Right top panel - File listing (normal or full scan)
         else if (app.file_entries.is_some() && !app.scanning && !app.file_entries.as_ref().unwrap().is_empty()) || display_full_scan {
             let entries = if display_full_scan {
-                app.full_scan_results.as_ref().unwrap()
+                app.full_scan_results.as_ref().unwrap().as_slice()
             } else {
-                app.file_entries.as_ref().unwrap()
+                app.file_entries.as_ref().unwrap().as_slice()
             };
 
             let title = if display_full_scan {
@@ -259,7 +259,7 @@ pub fn draw_app<B: Backend>(
             let visible_entries: Vec<(usize, &crate::scanner::FileEntry)> = entries.iter()
                 .enumerate()
                 .skip(app.file_list_offset)
-                .take(20) // Show ~20 entries at a time
+                .take(crate::VISIBLE_ROWS)
                 .collect();
 
             // Show scroll indicators and count in the title
@@ -270,7 +270,7 @@ pub fn draw_app<B: Backend>(
             if app.file_list_offset > 0 {
                 title = format!("↟ {} ", title);
             }
-            if app.file_list_offset + 20 < entries.len() {
+            if app.file_list_offset + crate::VISIBLE_ROWS < entries.len() {
                 title = format!("{} ↡", title);
             }
 
